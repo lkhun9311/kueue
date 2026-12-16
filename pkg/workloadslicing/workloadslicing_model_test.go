@@ -60,7 +60,9 @@ func (s modelState) String() string {
 
 // modelSlice is one slice of a generated graph.
 // replaces is the index of the slice it replaces, or -1.
+// Names are shuffled, so the List of FinishReplacedWorkloadSlices, which orders by name, does not follow the chain.
 type modelSlice struct {
+	name       string
 	replaces   int
 	state      modelState
 	inactive   bool
@@ -68,7 +70,9 @@ type modelSlice struct {
 }
 
 type modelGraph struct {
-	slices        []modelSlice
+	slices []modelSlice
+	// sameSecond creates every slice in the same second, so normalizeActiveSlices gets them ordered by the tie-break, not by the chain.
+	sameSecond    bool
 	caller        int
 	useMergePatch bool
 	finisherName  string
@@ -78,11 +82,11 @@ type modelGraph struct {
 
 func (g modelGraph) String() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s caller=s%d mergePatch=%t failPatchAt=%d failFinishAt=%d:", g.finisherName, g.caller, g.useMergePatch, g.failPatchAt, g.failFinishAt)
-	for i, s := range g.slices {
-		fmt.Fprintf(&b, " s%d{%s", i, s.state)
+	fmt.Fprintf(&b, "%s caller=%s sameSecond=%t mergePatch=%t failPatchAt=%d failFinishAt=%d:", g.finisherName, g.name(g.caller), g.sameSecond, g.useMergePatch, g.failPatchAt, g.failFinishAt)
+	for _, s := range g.slices {
+		fmt.Fprintf(&b, " %s{%s", s.name, s.state)
 		if s.replaces >= 0 {
-			fmt.Fprintf(&b, " replaces=s%d", s.replaces)
+			fmt.Fprintf(&b, " replaces=%s", g.name(s.replaces))
 		}
 		if s.inactive {
 			b.WriteString(" inactive")
@@ -97,9 +101,10 @@ func (g modelGraph) String() string {
 
 func generateModelGraph(r *rand.Rand) modelGraph {
 	n := 2 + r.IntN(4)
-	g := modelGraph{caller: r.IntN(n), useMergePatch: r.IntN(2) == 0}
+	g := modelGraph{caller: r.IntN(n), useMergePatch: r.IntN(2) == 0, sameSecond: r.IntN(2) == 0}
+	names := r.Perm(n)
 	for i := range n {
-		s := modelSlice{replaces: -1, state: modelState(r.IntN(4)), inactive: r.IntN(3) == 0}
+		s := modelSlice{name: fmt.Sprintf("w%d", names[i]), replaces: -1, state: modelState(r.IntN(4)), inactive: r.IntN(3) == 0}
 		if i > 0 && r.IntN(4) != 0 {
 			// Chains are the common shape, forks come from races.
 			s.replaces = i - 1
@@ -113,17 +118,21 @@ func generateModelGraph(r *rand.Rand) modelGraph {
 	return g
 }
 
-func modelName(i int) string { return fmt.Sprintf("s%d", i) }
+func (g modelGraph) name(i int) string { return g.slices[i].name }
 
 func (g modelGraph) objects(now time.Time) []client.Object {
 	var objs []client.Object
 	for i, s := range g.slices {
-		w := utiltestingapi.MakeWorkload(modelName(i), "ns").Creation(now.Add(time.Duration(i) * time.Second)).Active(!s.inactive)
+		created := now.Add(time.Duration(i) * time.Second)
+		if g.sameSecond {
+			created = now
+		}
+		w := utiltestingapi.MakeWorkload(s.name, "ns").Creation(created).Active(!s.inactive)
 		if i > 0 {
-			w.Annotation(kueue.WorkloadSliceNameAnnotation, modelName(0))
+			w.Annotation(kueue.WorkloadSliceNameAnnotation, g.name(0))
 		}
 		if s.replaces >= 0 {
-			w.Annotation(WorkloadSliceReplacementFor, "ns/"+modelName(s.replaces))
+			w.Annotation(WorkloadSliceReplacementFor, "ns/"+g.name(s.replaces))
 		}
 		if s.reclaiming {
 			w.Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -224,7 +233,7 @@ func (g modelGraph) modelCall(ctx context.Context, cl client.Client, now time.Ti
 	clk := testingclock.NewFakeClock(now)
 	if g.finisherName == "FinishReplacedWorkloadSlices" {
 		caller := &kueue.Workload{}
-		if err := cl.Get(ctx, types.NamespacedName{Namespace: "ns", Name: modelName(g.caller)}, caller); err != nil {
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: "ns", Name: g.name(g.caller)}, caller); err != nil {
 			if apierrors.IsNotFound(err) {
 				return nil, false, nil
 			}
@@ -245,18 +254,24 @@ func (g modelGraph) modelCall(ctx context.Context, cl client.Client, now time.Ti
 	if len(notFinished) < 2 {
 		return nil, false, nil
 	}
-	slices.SortFunc(notFinished, func(a, b kueue.Workload) int { return a.CreationTimestamp.Compare(b.CreationTimestamp.Time) })
+	// The name stands in for the UID that FindNotFinishedWorkloads breaks a tie with.
+	slices.SortFunc(notFinished, func(a, b kueue.Workload) int {
+		if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
 	got, err := normalizeActiveSlices(ctx, cl, clk, notFinished)
 	return got, true, err
 }
 
 // checkModelInvariants reports the first broken invariant of the stored slices, judged against the activation the graph started with.
-// A failed finish may leave a deactivated replacement whose predecessor is not finished yet, so that is checked only once the calls converged.
+// A failed finish may leave a deactivated replacement whose predecessor is not finished, so that is checked only on a fault-free run.
 func (g modelGraph) checkModelInvariants(ctx context.Context, cl client.Client, converged bool) (string, error) {
 	stored := make(map[int]*kueue.Workload)
 	for i := range g.slices {
 		wl := &kueue.Workload{}
-		if err := cl.Get(ctx, types.NamespacedName{Namespace: "ns", Name: modelName(i)}, wl); err != nil {
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: "ns", Name: g.name(i)}, wl); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
@@ -273,14 +288,14 @@ func (g modelGraph) checkModelInvariants(ctx context.Context, cl client.Client, 
 	}
 	for i, wl := range stored {
 		if g.slices[i].inactive && workload.IsActive(wl) {
-			return fmt.Sprintf("s%d was reactivated", i), nil
+			return fmt.Sprintf("%s was reactivated", g.name(i)), nil
 		}
 		p := g.slices[i].replaces
 		if !workload.IsFinished(wl) && finished(p) && carries(p) && workload.IsActive(wl) {
-			return fmt.Sprintf("s%d is active and not finished, but s%d it replaces is finished after the deactivation reached it", i, p), nil
+			return fmt.Sprintf("%s is active and not finished, but %s it replaces is finished after the deactivation reached it", g.name(i), g.name(p)), nil
 		}
 		if converged && !g.slices[i].inactive && !workload.IsActive(wl) && (!finished(p) || !carries(p)) {
-			return fmt.Sprintf("s%d was deactivated, but no deactivated slice it replaces was finished", i), nil
+			return fmt.Sprintf("%s was deactivated, but no deactivated slice it replaces was finished", g.name(i)), nil
 		}
 	}
 	return "", nil
@@ -350,15 +365,15 @@ func runModelGraph(g modelGraph) (string, error) {
 	}
 
 	mc.failPatchAt, mc.failFinishAt, mc.writes = 0, 0, nil
-	_, retried, err := g.modelCall(ctx, cl, now)
-	if err != nil {
+	if _, _, err := g.modelCall(ctx, cl, now); err != nil {
 		return fmt.Sprintf("the retry after the injected failure: %v", err), nil
 	}
 	if v := checkWriteOrder(mc.writes); v != "" {
 		return "the retry: " + v, nil
 	}
-	// A retry that had nothing to call on, such as a finished caller, leaves the state the failure left.
-	v, err := g.checkModelInvariants(ctx, cl, retried)
+	// A retry does not finish a slice whose replacement the failed reconcile already finished, which happens without deactivations too.
+	// Such a slice keeps the deactivation it passed on, so only the safety invariants are checked after a failure.
+	v, err := g.checkModelInvariants(ctx, cl, false)
 	if v != "" {
 		v = "after the retry: " + v
 	}
@@ -383,10 +398,10 @@ func shrinkModelGraph(g modelGraph) modelGraph {
 			}
 			s := g.slices[i]
 			for _, simpler := range []modelSlice{
-				{replaces: -1, state: s.state, inactive: s.inactive, reclaiming: s.reclaiming},
-				{replaces: s.replaces, state: s.state, reclaiming: s.reclaiming},
-				{replaces: s.replaces, state: s.state, inactive: s.inactive},
-				{replaces: s.replaces, state: modelAdmitted, inactive: s.inactive},
+				{name: s.name, replaces: -1, state: s.state, inactive: s.inactive, reclaiming: s.reclaiming},
+				{name: s.name, replaces: s.replaces, state: s.state, reclaiming: s.reclaiming},
+				{name: s.name, replaces: s.replaces, state: s.state, inactive: s.inactive},
+				{name: s.name, replaces: s.replaces, state: modelAdmitted, inactive: s.inactive},
 			} {
 				if simpler != s {
 					c := g
